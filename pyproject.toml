@@ -1,0 +1,17 @@
+[project]
+name = "lod3-facade-extraction"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "geopandas>=1.1.2",
+    "laspy[lazrs]>=2.7.0",
+    "numpy>=2.4.2",
+    "pillow>=11.0.0",
+    "pyvista>=0.47.0",
+    "scipy>=1.15.0",
+    "shapely>=2.1.2",
+    "torch>=2.10.0",
+    "transformers>=5.2.0",
+]

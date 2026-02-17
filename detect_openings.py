@@ -10,7 +10,8 @@ from PIL import Image
 from transformers import AutoModelForZeroShotObjectDetection, AutoProcessor
 
 MODEL_ID = "IDEA-Research/grounding-dino-base"
-TEXT_PROMPT = "window . door ."
+TEXT_PROMPT = "window. door."
+VALID_LABELS = {"window", "door"}
 BOX_THRESHOLD = 0.25
 TEXT_THRESHOLD = 0.2
 
@@ -66,10 +67,13 @@ def detect_openings(
     for box, score, label in zip(
         results["boxes"], results["scores"], results["labels"]
     ):
+        clean_label = label.strip().lower()
+        if clean_label not in VALID_LABELS:
+            continue
         box_np = box.cpu().numpy()
         detections.append({
             "bbox": box_np.tolist(),  # [x1, y1, x2, y2] in pixels
-            "label": label.strip().lower(),
+            "label": clean_label,
             "confidence": score.item(),
         })
 

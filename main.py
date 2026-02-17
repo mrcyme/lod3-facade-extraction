@@ -31,18 +31,18 @@ from extract_facade_images import (
 )
 from preprocess import (
     filter_internal_walls,
-    filter_walls_to_extent,
-    load_wall_surfaces,
+    filter_surfaces_to_extent,
+    load_all_surfaces,
 )
 
 # ── Configuration ─────────────────────────────────────────────────────────
 GPKG_PATH = "gpkg/UrbISBuildings3D_21009.gpkg"
-LAZ_PATH = "Tulipe_Mobile.laz"
+LAZ_PATH = "Tulipe_Merged.laz"
 OUTPUT_DIR = Path("output")
 IMAGE_DIR = OUTPUT_DIR / "facade_images_dino"
 CITYJSON_PATH = OUTPUT_DIR / "lod3_model.city.json"
 
-MAX_FACADES = 10  # limit for testing
+MAX_FACADES = 10000 # limit for testing
 
 
 def main():
@@ -55,15 +55,21 @@ def main():
     print("=" * 60)
 
     xyz, rgb = load_point_cloud(LAZ_PATH)
-    walls = load_wall_surfaces(GPKG_PATH)
+    all_surfaces = load_all_surfaces(GPKG_PATH)
 
-    print("Filtering walls to LAZ extent...")
-    all_walls_in_extent = filter_walls_to_extent(walls, xyz)
+    print("Filtering surfaces to LAZ extent...")
+    all_surfaces = filter_surfaces_to_extent(all_surfaces, xyz)
 
-    # Keep all walls for CityJSON (including internal / unsupported ones)
-    all_walls_for_cityjson = list(all_walls_in_extent)
+    # Separate walls from non-walls (roof, ground)
+    walls_in_extent = [s for s in all_surfaces if s["type"] == "WALLSURFACE"]
+    non_walls = [s for s in all_surfaces if s["type"] != "WALLSURFACE"]
+    print(f"  {len(walls_in_extent):,} walls, {len(non_walls):,} non-walls (roof/ground)")
 
-    walls = filter_internal_walls(all_walls_in_extent)
+    # Tag each wall with an index for later deduplication
+    for i, w in enumerate(walls_in_extent):
+        w["_extent_idx"] = i
+
+    walls = filter_internal_walls(walls_in_extent)
 
     print("Filtering points to walls extent...")
     xyz, rgb = filter_points_to_walls_extent(xyz, rgb, walls, BBOX_PADDING)
@@ -125,6 +131,7 @@ def main():
             "local_x_min": local_x_min,
             "local_y_max": local_y_max,
             "wall_coords_3d": facade["all_coords_3d"],
+            "source_wall_indices": facade["source_wall_indices"],
         })
 
         if len(facade_data) >= MAX_FACADES:
@@ -134,20 +141,40 @@ def main():
           f"(limited to {MAX_FACADES})")
 
     # Free point cloud memory before loading DINO model
-    del xyz, rgb, walls, facades
+    del xyz, rgb
     import gc
     gc.collect()
     print("  (freed point cloud memory)")
 
-    # Build list of background walls (all walls not processed by DINO)
-    processed_bids_indices = {(fd["busolid_id"], fd["facade_index"]) for fd in facade_data}
-    background_walls = []
-    for w in all_walls_for_cityjson:
-        background_walls.append({
-            "busolid_id": w["busolid_id"],
-            "wall_coords_3d": w["coords_3d"],
+    # Track which extent-level wall indices were consumed by DINO facades.
+    # facade source_wall_indices are relative to `walls` (post internal-filter).
+    # Map them back to `walls_in_extent` via _extent_idx.
+    processed_extent_indices = set()
+    for fd in facade_data:
+        for wi in fd["source_wall_indices"]:
+            processed_extent_indices.add(walls[wi]["_extent_idx"])
+
+    # Remaining walls = walls in extent NOT consumed by a DINO-processed facade
+    remaining_walls = []
+    for w in walls_in_extent:
+        if w["_extent_idx"] not in processed_extent_indices:
+            remaining_walls.append({
+                "busolid_id": w["busolid_id"],
+                "wall_coords_3d": w["coords_3d"],
+            })
+
+    # Non-wall surfaces (roof, ground) passed through as-is
+    other_surfaces = []
+    for s in non_walls:
+        other_surfaces.append({
+            "busolid_id": s["busolid_id"],
+            "wall_coords_3d": s["coords_3d"],
+            "type": s["type"],
         })
-    del all_walls_in_extent, all_walls_for_cityjson
+
+    print(f"  {len(remaining_walls):,} remaining walls (not DINO-processed)")
+    print(f"  {len(other_surfaces):,} other surfaces (roof/ground)")
+    del walls_in_extent, walls, facades, non_walls
 
     # ── Step 4: Opening detection with Grounding DINO ─────────────────────
     print("\n" + "=" * 60)
@@ -195,7 +222,11 @@ def main():
     print("STEP 5-6: CityJSON generation")
     print("=" * 60)
 
-    build_cityjson(facade_data, CITYJSON_PATH, background_walls=background_walls)
+    build_cityjson(
+        facade_data, CITYJSON_PATH,
+        background_walls=remaining_walls,
+        other_surfaces=other_surfaces,
+    )
 
     elapsed = time.time() - t_start
     print(f"\nPipeline complete in {elapsed:.1f}s")

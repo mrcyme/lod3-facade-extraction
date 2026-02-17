@@ -219,6 +219,7 @@ def merge_coplanar_walls(
             "busolid_id": bid,
             "all_coords_3d": all_coords,
             "num_original_walls": len(members),
+            "source_wall_indices": list(members),
         })
 
     print(f"  {len(walls):,} walls -> {len(facades):,} facades "
@@ -235,9 +236,10 @@ def extract_facade_points(
     plane_dist_threshold: float = PLANE_DISTANCE_THRESHOLD,
     bbox_padding: float = BBOX_PADDING,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Extract points near a facade plane.
+    """Extract points near a facade plane, clipped to the wall polygon.
 
     Stage 1: bbox filter. Stage 2: perpendicular distance to plane.
+    Stage 3: clip to wall polygon footprint in local 2D coordinates.
     Returns (xyz_filtered, rgb_filtered).
     """
     coords = facade["all_coords_3d"]
@@ -262,7 +264,30 @@ def extract_facade_points(
     diffs = candidates - origin
     dists = np.abs(diffs @ normal)
     plane_mask = dists <= plane_dist_threshold
-    return candidates[plane_mask], candidates_rgb[plane_mask]
+    candidates = candidates[plane_mask]
+    candidates_rgb = candidates_rgb[plane_mask]
+
+    if len(candidates) == 0:
+        return np.empty((0, 3)), np.empty((0, 3), dtype=np.uint8)
+
+    # Stage 3: clip to wall polygon footprint in local 2D coords
+    x_ax, y_ax, _, _ = build_local_coordinate_system(normal, origin)
+
+    # Project wall polygon to local 2D
+    wall_diffs = coords - origin
+    wall_lx = wall_diffs @ x_ax
+    wall_ly = wall_diffs @ y_ax
+    wall_poly_2d = shapely.Polygon(np.column_stack([wall_lx, wall_ly]))
+    if not wall_poly_2d.is_valid:
+        wall_poly_2d = wall_poly_2d.buffer(0)
+
+    # Project candidate points to local 2D and test containment
+    pt_diffs = candidates - origin
+    pt_lx = pt_diffs @ x_ax
+    pt_ly = pt_diffs @ y_ax
+    inside = shapely.contains_xy(wall_poly_2d, pt_lx, pt_ly)
+
+    return candidates[inside], candidates_rgb[inside]
 
 
 # ── 3D -> 2D Projection ──────────────────────────────────────────────────

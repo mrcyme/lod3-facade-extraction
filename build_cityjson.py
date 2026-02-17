@@ -95,38 +95,50 @@ def filter_detections(
         det_out = {**det, "label": label, "area_m2": area}
         filtered.append(det_out)
 
-    # Remove nested boxes: if a detection's bbox is contained within another
-    # detection of the same label, keep only the outer one.
-    filtered = _remove_nested_boxes(filtered)
+    # NMS: suppress overlapping same-label detections by IoU
+    filtered = _nms_by_iou(filtered)
 
     return filtered
 
 
-def _remove_nested_boxes(detections: list[dict]) -> list[dict]:
-    """Remove detections whose bbox is fully contained in a larger same-label bbox."""
+IOU_THRESHOLD = 0.3  # suppress overlapping boxes above this IoU
+
+
+def _box_iou(box_a: list[float], box_b: list[float]) -> float:
+    """Compute IoU between two [x1, y1, x2, y2] bounding boxes."""
+    x1 = max(box_a[0], box_b[0])
+    y1 = max(box_a[1], box_b[1])
+    x2 = min(box_a[2], box_b[2])
+    y2 = min(box_a[3], box_b[3])
+    inter = max(0, x2 - x1) * max(0, y2 - y1)
+    area_a = (box_a[2] - box_a[0]) * (box_a[3] - box_a[1])
+    area_b = (box_b[2] - box_b[0]) * (box_b[3] - box_b[1])
+    union = area_a + area_b - inter
+    if union <= 0:
+        return 0.0
+    return inter / union
+
+
+def _nms_by_iou(
+    detections: list[dict], iou_threshold: float = IOU_THRESHOLD
+) -> list[dict]:
+    """Cross-class NMS: suppress lower-confidence boxes that overlap above
+    iou_threshold with a higher-confidence one, regardless of label."""
     if len(detections) <= 1:
         return detections
 
-    suppressed = set()
-    for i, det_i in enumerate(detections):
-        if i in suppressed:
-            continue
-        x1i, y1i, x2i, y2i = det_i["bbox"]
-        for j, det_j in enumerate(detections):
-            if j <= i or j in suppressed:
-                continue
-            if det_i["label"] != det_j["label"]:
-                continue
-            x1j, y1j, x2j, y2j = det_j["bbox"]
-            # Check if j is inside i
-            if x1i <= x1j and y1i <= y1j and x2i >= x2j and y2i >= y2j:
-                suppressed.add(j)
-            # Check if i is inside j
-            elif x1j <= x1i and y1j <= y1i and x2j >= x2i and y2j >= y2i:
-                suppressed.add(i)
-                break  # i is suppressed, no need to check further
-
-    return [d for k, d in enumerate(detections) if k not in suppressed]
+    # Sort by confidence descending
+    dets = sorted(detections, key=lambda d: d["confidence"], reverse=True)
+    keep = []
+    for det in dets:
+        suppressed = False
+        for kept in keep:
+            if _box_iou(det["bbox"], kept["bbox"]) > iou_threshold:
+                suppressed = True
+                break
+        if not suppressed:
+            keep.append(det)
+    return keep
 
 
 def build_opening_polygon_3d(
@@ -207,10 +219,18 @@ def cut_openings_in_wall(
     return rings_3d
 
 
+GPKG_TO_CITYJSON_TYPE = {
+    "WALLSURFACE": "WallSurface",
+    "ROOFSURFACE": "RoofSurface",
+    "GROUNDSURFACE": "GroundSurface",
+}
+
+
 def build_cityjson(
     facade_results: list[dict],
     output_path: str | Path,
     background_walls: list[dict] | None = None,
+    other_surfaces: list[dict] | None = None,
 ) -> None:
     """Build a CityJSON 1.1 file from facade detection results.
 
@@ -218,7 +238,9 @@ def build_cityjson(
         - busolid_id, wall_coords_3d, normal, x_axis, y_axis, z_axis,
           origin, detections (list of dicts with corners_3d, label, confidence)
     background_walls: optional list of dicts with busolid_id, wall_coords_3d
-        for walls that were filtered out (no openings, plain WallSurface).
+        for remaining walls not processed by DINO (plain WallSurface).
+    other_surfaces: optional list of dicts with busolid_id, wall_coords_3d, type
+        for non-wall surfaces (RoofSurface, GroundSurface).
     """
     output_path = Path(output_path)
 
@@ -239,6 +261,13 @@ def build_cityjson(
         for i, bw in enumerate(background_walls):
             bid = str(bw["busolid_id"])
             bg_buildings.setdefault(bid, []).append(i)
+
+    # Group other surfaces (roof, ground) by building
+    other_buildings: dict[str, list[int]] = {}
+    if other_surfaces:
+        for i, os_ in enumerate(other_surfaces):
+            bid = str(os_["busolid_id"])
+            other_buildings.setdefault(bid, []).append(i)
 
     def add_vertex(pt: list[float]) -> int:
         """Add a 3D point, return its index."""
@@ -317,6 +346,23 @@ def build_cityjson(
                     semantics_values.append(surface_idx)
                     surface_idx += 1
 
+        # Add other surfaces (roof, ground)
+        if bid in other_buildings and other_surfaces:
+            for osi in other_buildings[bid]:
+                os_ = other_surfaces[osi]
+                coords = os_["wall_coords_3d"]
+                if isinstance(coords, np.ndarray):
+                    coords = coords.tolist()
+                sem_type = GPKG_TO_CITYJSON_TYPE.get(os_["type"], "WallSurface")
+                if len(coords) >= 3:
+                    if not np.allclose(coords[0], coords[-1]):
+                        coords.append(coords[0])
+                    ring_indices = [add_vertex(pt) for pt in coords]
+                    surfaces.append([ring_indices])
+                    semantics_surfaces.append({"type": sem_type})
+                    semantics_values.append(surface_idx)
+                    surface_idx += 1
+
         if not surfaces:
             continue
 
@@ -338,16 +384,18 @@ def build_cityjson(
             "geometry": [geometry],
         }
 
-    # Add buildings that only have background walls (no detected facades at all)
-    if background_walls:
-        for bid, bw_indices in bg_buildings.items():
-            if bid in buildings:
-                continue  # already handled above
-            surfaces = []
-            semantics_surfaces = []
-            semantics_values = []
-            surface_idx = 0
-            for bwi in bw_indices:
+    # Add buildings that only have background walls / other surfaces (no DINO facades)
+    all_extra_bids = set(bg_buildings.keys()) | set(other_buildings.keys())
+    for bid in all_extra_bids:
+        if bid in buildings:
+            continue  # already handled above
+        surfaces = []
+        semantics_surfaces = []
+        semantics_values = []
+        surface_idx = 0
+        # Background walls
+        if bid in bg_buildings and background_walls:
+            for bwi in bg_buildings[bid]:
                 bw = background_walls[bwi]
                 coords = bw["wall_coords_3d"]
                 if isinstance(coords, np.ndarray):
@@ -360,22 +408,38 @@ def build_cityjson(
                     semantics_surfaces.append({"type": "WallSurface"})
                     semantics_values.append(surface_idx)
                     surface_idx += 1
-            if surfaces:
-                geometry = {
-                    "type": "Solid",
-                    "lod": "3",
-                    "boundaries": [surfaces],
-                    "semantics": {
-                        "surfaces": semantics_surfaces,
-                        "values": [semantics_values],
-                    },
-                }
-                obj_id = bid.rsplit("/", 1)[-1].replace(":", "_")
-                city_objects[obj_id] = {
-                    "type": "Building",
-                    "attributes": {"busolid_id": bid},
-                    "geometry": [geometry],
-                }
+        # Other surfaces (roof, ground)
+        if bid in other_buildings and other_surfaces:
+            for osi in other_buildings[bid]:
+                os_ = other_surfaces[osi]
+                coords = os_["wall_coords_3d"]
+                if isinstance(coords, np.ndarray):
+                    coords = coords.tolist()
+                sem_type = GPKG_TO_CITYJSON_TYPE.get(os_["type"], "WallSurface")
+                if len(coords) >= 3:
+                    if not np.allclose(coords[0], coords[-1]):
+                        coords.append(coords[0])
+                    ring_indices = [add_vertex(pt) for pt in coords]
+                    surfaces.append([ring_indices])
+                    semantics_surfaces.append({"type": sem_type})
+                    semantics_values.append(surface_idx)
+                    surface_idx += 1
+        if surfaces:
+            geometry = {
+                "type": "Solid",
+                "lod": "3",
+                "boundaries": [surfaces],
+                "semantics": {
+                    "surfaces": semantics_surfaces,
+                    "values": [semantics_values],
+                },
+            }
+            obj_id = bid.rsplit("/", 1)[-1].replace(":", "_")
+            city_objects[obj_id] = {
+                "type": "Building",
+                "attributes": {"busolid_id": bid},
+                "geometry": [geometry],
+            }
 
     # Compute transform: translate to reduce coordinate magnitude
     if not all_vertices_float:
@@ -418,6 +482,8 @@ def build_cityjson(
         1 for fr in facade_results for d in fr.get("detections", [])
     )
     n_bg_walls = len(background_walls) if background_walls else 0
+    n_other = len(other_surfaces) if other_surfaces else 0
     print(f"CityJSON written to {output_path}")
     print(f"  {n_buildings} buildings, {n_openings} openings, "
-          f"{n_bg_walls} background walls, {len(vertices_int)} vertices")
+          f"{n_bg_walls} background walls, {n_other} other surfaces, "
+          f"{len(vertices_int)} vertices")

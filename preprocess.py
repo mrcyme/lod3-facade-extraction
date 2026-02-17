@@ -64,6 +64,46 @@ def load_wall_surfaces(gpkg_path: str) -> list[dict]:
     return walls
 
 
+def load_all_surfaces(gpkg_path: str) -> list[dict]:
+    """Load all face types (WALLSURFACE, ROOFSURFACE, GROUNDSURFACE) from GPKG.
+
+    Returns list of dicts with keys: polygon, busolid_id, coords_3d, type.
+    """
+    print(f"Loading all surfaces from {gpkg_path}...")
+    meta, _fids, wkb, field_arrays = raw_read(gpkg_path, layer="BuildingFaces")
+    field_names = meta["fields"].tolist()
+
+    geometries = shapely.from_wkb(wkb, on_invalid="ignore")
+    type_idx = field_names.index("TYPE")
+    types = field_arrays[type_idx]
+    busolid_idx = field_names.index("BUSOLID_ID")
+    busolid_ids = field_arrays[busolid_idx]
+
+    surfaces = []
+    for geom, ftype, bid in zip(geometries, types, busolid_ids):
+        if geom is None or geom.is_empty:
+            continue
+        if ftype not in ("WALLSURFACE", "ROOFSURFACE", "GROUNDSURFACE"):
+            continue
+        polys = list(geom.geoms) if geom.geom_type == "MultiPolygon" else [geom]
+        for poly in polys:
+            coords = shapely.get_coordinates(poly.exterior, include_z=True)
+            if len(coords) < 4:
+                continue
+            surfaces.append({
+                "polygon": poly,
+                "busolid_id": bid,
+                "coords_3d": coords,
+                "type": ftype,
+            })
+    counts = {}
+    for s in surfaces:
+        counts[s["type"]] = counts.get(s["type"], 0) + 1
+    print(f"  {len(surfaces):,} surfaces loaded: "
+          + ", ".join(f"{v:,} {k}" for k, v in sorted(counts.items())))
+    return surfaces
+
+
 def filter_walls_to_extent(
     walls: list[dict], xyz: np.ndarray, buffer: float = 5.0
 ) -> list[dict]:
@@ -72,6 +112,16 @@ def filter_walls_to_extent(
     Uses the 2D convex hull of the point cloud (buffered by `buffer` metres)
     instead of a simple bounding box, which avoids keeping walls in corners
     of the bbox that have no actual point coverage.
+    """
+    return filter_surfaces_to_extent(walls, xyz, buffer)
+
+
+def filter_surfaces_to_extent(
+    surfaces: list[dict], xyz: np.ndarray, buffer: float = 5.0
+) -> list[dict]:
+    """Keep surfaces whose 2D centroid falls within the point cloud convex hull.
+
+    Works for any surface type (WALLSURFACE, ROOFSURFACE, GROUNDSURFACE).
     """
     from scipy.spatial import ConvexHull
 
@@ -83,12 +133,12 @@ def filter_walls_to_extent(
           f"(buffered {buffer}m: {extent.area:.0f} m²)")
 
     filtered = []
-    for w in walls:
-        c = w["coords_3d"]
-        wall_centroid = shapely.Point(c[:, :2].mean(axis=0))
-        if extent.contains(wall_centroid):
-            filtered.append(w)
-    print(f"  {len(filtered):,} walls within LAZ extent (was {len(walls):,})")
+    for s in surfaces:
+        c = s["coords_3d"]
+        centroid = shapely.Point(c[:, :2].mean(axis=0))
+        if extent.contains(centroid):
+            filtered.append(s)
+    print(f"  {len(filtered):,} surfaces within LAZ extent (was {len(surfaces):,})")
     return filtered
 
 
